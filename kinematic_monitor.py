@@ -2,20 +2,18 @@
 """
 kinematic_monitor.py
 ====================
-Markerless kinematic monitoring for ergometer rowing, stationary cycling and
-treadmill running with MediaPipe Pose + OpenCV.
+Markerless fatigue monitoring for ergometer rowing, stationary cycling and
+treadmill running with MediaPipe Pose + OpenCV, filmed from the side.
 
-Per frame it tracks joint angles, joint angular velocities, end-effector
-speeds, posture (slouching) and cadence / stroke rate. Per movement cycle it
-measures range of motion, left/right asymmetry, smoothness and variability.
-After a short baseline it compares each new cycle with the athlete's own
-"fresh" movement pattern and outputs two continuous scores:
+Per frame it tracks joint angles and joint angular velocities of the body side
+facing the camera, limb speed, posture (slouching) and cadence / stroke rate.
+Per movement cycle it measures range of motion, peak limb speed, smoothness
+and variability. After a short baseline it compares each new cycle with the
+athlete's own "fresh" movement pattern and outputs a continuous
 
-  * Physical Intensity Score (0-100): how hard the athlete is moving right now
-    (cadence + limb speed).
   * Fatigue Index (0-100): how far the movement has broken down from baseline
     (shorter range of motion, slower peak limb speed, slouching, more
-    asymmetry, more cycle-to-cycle variability, jerkier motion, falling rate).
+    cycle-to-cycle variability, jerkier motion, falling rate).
 
 Usage
 -----
@@ -23,17 +21,17 @@ Usage
   python kinematic_monitor.py --activity cycling --source 0            # webcam
   python kinematic_monitor.py --activity running --source run.mp4 --save-video --no-display
 
-Outputs (in --out, default ./results/<source-name>/):
-  frames.csv    one row per frame: rate, intensity, fatigue, slouch, angles, velocities
+Outputs (in --out, default ./results/<source-name>_<activity>/):
+  frames.csv    one row per frame: rate, fatigue, slouch, angles, velocities
   cycles.csv    one row per stroke / revolution / stride, with fatigue components
   summary.json  session summary and baseline values
   timeline.png  plot of the scores over time (if matplotlib is installed)
   overlay.mp4   annotated video (with --save-video)
 
 Camera set-up: side-on (sagittal) view, whole body in frame, camera at about
-hip height, 3-4 m away, 60 fps if possible (needed for running). A 30-45
-degree front-oblique view gives better left/right asymmetry, because in a pure
-side view the far limbs are partly hidden.
+hip height, 3-4 m away, 60 fps if possible (needed for running). Only the body
+side facing the camera is analysed; it is picked automatically from landmark
+visibility during the warm-up, or set with --side.
 
 Requires: pip install mediapipe opencv-python numpy   (matplotlib optional)
 """
@@ -59,10 +57,10 @@ L_SHOULDER, R_SHOULDER, L_ELBOW, R_ELBOW, L_WRIST, R_WRIST = 11, 12, 13, 14, 15,
 L_HIP, R_HIP, L_KNEE, R_KNEE, L_ANKLE, R_ANKLE = 23, 24, 25, 26, 27, 28
 L_HEEL, R_HEEL, L_FOOT, R_FOOT = 29, 30, 31, 32
 
-# (shoulder, elbow, wrist, hip, knee, ankle, foot) per side
+# (ear, shoulder, elbow, wrist, hip, knee, ankle, foot) per side
 SIDES = {
-    "L": (L_SHOULDER, L_ELBOW, L_WRIST, L_HIP, L_KNEE, L_ANKLE, L_FOOT),
-    "R": (R_SHOULDER, R_ELBOW, R_WRIST, R_HIP, R_KNEE, R_ANKLE, R_FOOT),
+    "L": (L_EAR, L_SHOULDER, L_ELBOW, L_WRIST, L_HIP, L_KNEE, L_ANKLE, L_FOOT),
+    "R": (R_EAR, R_SHOULDER, R_ELBOW, R_WRIST, R_HIP, R_KNEE, R_ANKLE, R_FOOT),
 }
 
 SKELETON = [
@@ -73,18 +71,7 @@ SKELETON = [
     (R_ANKLE, R_HEEL), (R_HEEL, R_FOOT), (R_ANKLE, R_FOOT), (L_EAR, R_EAR),
 ]
 
-# Segment (proximal, distal, fraction of body mass), after Winter (2009).
-# Forearm and hand are lumped into one segment.
-SEGMENTS = [
-    (L_SHOULDER, L_ELBOW, 0.028), (R_SHOULDER, R_ELBOW, 0.028),
-    (L_ELBOW, L_WRIST, 0.022), (R_ELBOW, R_WRIST, 0.022),
-    (L_HIP, L_KNEE, 0.100), (R_HIP, R_KNEE, 0.100),
-    (L_KNEE, L_ANKLE, 0.0465), (R_KNEE, R_ANKLE, 0.0465),
-    (L_ANKLE, L_FOOT, 0.0145), (R_ANKLE, R_FOOT, 0.0145),
-]
-TRUNK_MASS = 0.578  # trunk + head/neck
-
-ANGLE_BASES = ("knee", "hip", "elbow", "ankle")
+ANGLE_KEYS = ("knee", "hip", "elbow", "ankle")
 UP = np.array([0.0, -1.0, 0.0])  # MediaPipe world y-axis points down
 
 
@@ -97,46 +84,35 @@ class Profile:
     band_hz: tuple          # plausible movement-cycle frequency range
     per_min: float          # cycles/s -> reported unit per minute
     rate_unit: str
-    rate_ref: tuple         # reported rate that maps to intensity 0 and 1
-    speed_keys: tuple       # end effectors used for limb speed
-    speed_ref: float        # mean end-effector speed (m/s) that maps to intensity 1
-    sym_keys: tuple         # L/R features compared for asymmetry
+    effector: str           # limb whose speed is tracked: "wrist" or "ankle"
     rom_label: str          # what the main range-of-motion measure is
-    antiphase: bool         # L/R move in antiphase (cycling, running) or together (rowing)
     weights: dict = field(default_factory=dict)  # fatigue component weights
 
 
 PROFILES = {
-    # One cycle = one stroke. Signal: mean knee angle (both legs drive together).
+    # One cycle = one stroke. Signal: knee angle.
     "rowing": Profile(
         name="rowing", band_hz=(0.25, 0.80), per_min=60.0, rate_unit="spm",
-        rate_ref=(16.0, 36.0), speed_keys=("wrist_L_speed", "wrist_R_speed"), speed_ref=1.1,
-        sym_keys=("knee", "hip", "elbow"), rom_label="stroke length (hand-foot travel, m)",
-        antiphase=False,
-        weights=dict(rom_loss=0.20, speed_loss=0.20, slouch=0.20, asymmetry=0.10,
+        effector="wrist", rom_label="stroke length (hand-foot travel, m)",
+        weights=dict(rom_loss=0.25, speed_loss=0.20, slouch=0.25,
                      variability=0.10, jerk=0.10, rate_loss=0.10)),
-    # One cycle = one crank revolution. Signal: left minus right knee angle.
+    # One cycle = one crank revolution. Signal: knee angle.
     "cycling": Profile(
         name="cycling", band_hz=(0.6, 2.3), per_min=60.0, rate_unit="rpm",
-        rate_ref=(50.0, 110.0), speed_keys=("ankle_L_speed", "ankle_R_speed"), speed_ref=1.8,
-        sym_keys=("knee", "hip", "ankle"), rom_label="knee range of motion (deg)",
-        antiphase=True,
-        weights=dict(rom_loss=0.05, speed_loss=0.15, slouch=0.25, asymmetry=0.20,
-                     variability=0.15, jerk=0.10, rate_loss=0.10)),
-    # One cycle = one stride (two steps). Signal: fore-aft L-R ankle separation.
+        effector="ankle", rom_label="knee range of motion (deg)",
+        weights=dict(rom_loss=0.05, speed_loss=0.20, slouch=0.35,
+                     variability=0.20, jerk=0.10, rate_loss=0.10)),
+    # One cycle = one stride (two steps). Signal: fore-aft ankle position vs hip.
     "running": Profile(
         name="running", band_hz=(0.55, 1.9), per_min=120.0, rate_unit="steps/min",
-        rate_ref=(140.0, 190.0), speed_keys=("ankle_L_speed", "ankle_R_speed"), speed_ref=3.5,
-        sym_keys=("knee", "elbow", "ankle_exc"), rom_label="ankle fore-aft excursion (m)",
-        antiphase=True,
-        weights=dict(rom_loss=0.15, speed_loss=0.15, slouch=0.20, asymmetry=0.20,
-                     variability=0.10, jerk=0.10, rate_loss=0.10)),
+        effector="ankle", rom_label="ankle fore-aft excursion (m)",
+        weights=dict(rom_loss=0.20, speed_loss=0.20, slouch=0.25,
+                     variability=0.15, jerk=0.10, rate_loss=0.10)),
 }
 
 # Change in each fatigue component that counts as "fully broken down" (= 1.0)
 FATIGUE_SCALE = dict(rom_loss=0.15,      # 15 % shorter range of motion
                      speed_loss=0.20,    # 20 % lower peak limb speed
-                     asymmetry=10.0,     # +10 symmetry-index points
                      variability=0.05,   # +5 % coefficient of variation
                      jerk=1.0,           # +1 log-unit dimensionless jerk
                      rate_loss=0.10)     # 10 % lower cadence
@@ -223,14 +199,6 @@ def jerk_cost(t, x, fs=60.0):
     return float(math.log(max(dj, 1e-12)))
 
 
-def symmetry_index(left, right):
-    """Robinson symmetry index, 0 = perfectly symmetric (in %)."""
-    m = 0.5 * (abs(left) + abs(right))
-    if not np.isfinite(m) or m < 1e-9:
-        return float("nan")
-    return 100.0 * abs(left - right) / m
-
-
 def pos(x):
     return max(0.0, x) if np.isfinite(x) else 0.0
 
@@ -303,7 +271,7 @@ class CycleDetector:
         self.t_prev = None
 
     def update(self, t, x, expected_period=None):
-        """Returns ('cycle', t_start, t_half, t_end) | ('reset', t) | None."""
+        """Returns ('cycle', t_start, t_end) | ('reset', t) | None."""
         if not np.isfinite(x):
             return None
         if self.mean is None:
@@ -344,26 +312,27 @@ class CycleDetector:
         self.t_start = t
         if period > hi or half is None or not (start < half < t):
             return ("reset", t)  # pause / lost tracking: drop this cycle
-        return ("cycle", start, half, t)
+        return ("cycle", start, t)
 
 
 # --------------------------------------------------------------------------
-# Per-frame features
+# Per-frame features (camera-facing side only)
 # --------------------------------------------------------------------------
 class FeatureExtractor:
-    """Joint angles, angular velocities, segment speeds and posture from world landmarks."""
+    """Joint angles, angular velocities, limb speeds and posture from world landmarks."""
 
     VEL_TAU = 1.0 / (2 * math.pi * 6.0)  # ~6 Hz low-pass on derivatives
 
     def __init__(self, profile):
         self.profile = profile
-        self.t_prev = self.P_prev = None
+        self.t_prev = None
         self.ang_prev = {}
         self.vel = {}
-        self.seg_vel = None
-        # running: online PCA of L-R ankle separation to find the fore-aft axis
+        self.pos_prev = {}
+        self.lin_vel = {}
+        # running: online PCA of the ankle-hip vector to find the fore-aft axis
         self.cov = np.eye(3) * 1e-4
-        self.mu = np.zeros(3)
+        self.mu = None
         self.axis = None
 
     def _deriv(self, key, value, dt):
@@ -377,93 +346,82 @@ class FeatureExtractor:
         self.vel[key] = v
         return v
 
-    def __call__(self, t, P, vis):
-        dt = None if self.t_prev is None or t - self.t_prev > 0.3 else max(t - self.t_prev, 1e-3)
-        f = {"t": t}
-        sh = 0.5 * (P[L_SHOULDER] + P[R_SHOULDER])
-        hp = 0.5 * (P[L_HIP] + P[R_HIP])
-        trunk = sh - hp
+    def _speed(self, key, p, dt):
+        prev = self.pos_prev.get(key)
+        self.pos_prev[key] = p.copy()
+        if prev is None or dt is None:
+            return float(np.linalg.norm(self.lin_vel.get(key, np.zeros(3))))
+        raw = (p - prev) / dt
+        v = self.lin_vel.get(key, raw)
+        v = v + ema_alpha(dt, self.VEL_TAU) * (raw - v)
+        self.lin_vel[key] = v
+        return float(np.linalg.norm(v))
 
-        for side, (s, e, w, h, k, a, ft) in SIDES.items():
-            f[f"knee_{side}"] = angle3(P[h], P[k], P[a])
-            f[f"hip_{side}"] = angle3(P[s], P[h], P[k])
-            f[f"elbow_{side}"] = angle3(P[s], P[e], P[w])
-            f[f"ankle_{side}"] = angle3(P[k], P[a], P[ft])
-            f[f"vis_{side}"] = float(np.mean(vis[[s, e, w, h, k, a]]))
+    def __call__(self, t, P, vis, side):
+        dt = None if self.t_prev is None or t - self.t_prev > 0.3 else max(t - self.t_prev, 1e-3)
+        ear, s, e, w, h, k, a, ft = SIDES[side]
+        f = {"t": t, "side": side}
+        f["knee"] = angle3(P[h], P[k], P[a])
+        f["hip"] = angle3(P[s], P[h], P[k])
+        f["elbow"] = angle3(P[s], P[e], P[w])
+        f["ankle"] = angle3(P[k], P[a], P[ft])
+        f["vis"] = float(np.mean(vis[[s, e, w, h, k, a]]))
 
         # Posture
-        f["trunk_flex"] = angle_between(trunk, UP)          # trunk lean from vertical
-        ve = vis[[L_EAR, R_EAR]] + 1e-6
-        ear = (P[L_EAR] * ve[0] + P[R_EAR] * ve[1]) / ve.sum()
-        f["neck_flex"] = angle_between(ear - sh, trunk)      # head-forward angle
-        f["trunk_len"] = float(np.linalg.norm(trunk))        # shortens as the spine rounds
-        f["hand_foot"] = float(np.linalg.norm(
-            0.5 * (P[L_WRIST] + P[R_WRIST]) - 0.5 * (P[L_ANKLE] + P[R_ANKLE])))
+        trunk = P[s] - P[h]
+        f["trunk_flex"] = angle_between(trunk, UP)        # trunk lean from vertical
+        f["neck_flex"] = angle_between(P[ear] - P[s], trunk)  # head-forward angle
+        f["trunk_len"] = float(np.linalg.norm(trunk))      # shortens as the spine rounds
+        f["hand_foot"] = float(np.linalg.norm(P[w] - P[a]))
 
-        # Running: project ankles onto the dominant fore-aft axis
+        # Running: project the ankle onto the dominant fore-aft axis
         if self.profile.name == "running":
-            d = P[L_ANKLE] - P[R_ANKLE]
-            a = ema_alpha(dt or 1 / 30, 5.0)
-            self.mu += a * (d - self.mu)
+            d = P[a] - P[h]
+            if self.mu is None:
+                self.mu = d.copy()
+            alpha = ema_alpha(dt or 1 / 30, 5.0)
+            self.mu += alpha * (d - self.mu)
             dc = d - self.mu
-            self.cov += a * (np.outer(dc, dc) - self.cov)
-            w_, V = np.linalg.eigh(self.cov)
+            self.cov += alpha * (np.outer(dc, dc) - self.cov)
+            _, V = np.linalg.eigh(self.cov)
             axis = V[:, -1]
             if self.axis is not None and np.dot(axis, self.axis) < 0:
                 axis = -axis
             self.axis = axis
-            f["ankle_diff"] = float(np.dot(dc, axis))
-            f["ankle_exc_L"] = float(np.dot(P[L_ANKLE] - hp, axis))
-            f["ankle_exc_R"] = float(np.dot(P[R_ANKLE] - hp, axis))
+            f["ankle_exc"] = float(np.dot(dc, axis))
 
-        # Joint angular velocities (deg/s)
-        for base in ANGLE_BASES:
-            for side in ("L", "R"):
-                key = f"{base}_{side}"
-                f[f"{key}_vel"] = self._deriv(key, f[key], dt)
-        f["trunk_flex_vel"] = self._deriv("trunk_flex", f["trunk_flex"], dt)
+        # Joint angular velocities (deg/s); state is kept per side so a side
+        # switch during warm-up does not create a velocity spike
+        for key in ANGLE_KEYS + ("trunk_flex",):
+            f[f"{key}_vel"] = self._deriv(f"{side}_{key}", f[key], dt)
 
-        # Linear speeds (m/s) and a kinetic-energy proxy (J/kg)
-        if dt is not None and self.P_prev is not None:
-            raw = (P - self.P_prev) / dt
-            if self.seg_vel is None:
-                self.seg_vel = raw
-            self.seg_vel = self.seg_vel + ema_alpha(dt, self.VEL_TAU) * (raw - self.seg_vel)
-        V = self.seg_vel if self.seg_vel is not None else np.zeros_like(P)
-        for name, idx in (("wrist_L", L_WRIST), ("wrist_R", R_WRIST),
-                          ("ankle_L", L_ANKLE), ("ankle_R", R_ANKLE)):
-            f[f"{name}_speed"] = float(np.linalg.norm(V[idx]))
-        ke = sum(m * float(np.sum((0.5 * (V[p] + V[d])) ** 2)) for p, d, m in SEGMENTS)
-        vt = 0.25 * (V[L_SHOULDER] + V[R_SHOULDER] + V[L_HIP] + V[R_HIP])
-        f["kinetic"] = 0.5 * (ke + TRUNK_MASS * float(np.sum(vt ** 2)))
+        # Limb speeds (m/s)
+        f["wrist_speed"] = self._speed(f"{side}_wrist", P[w], dt)
+        f["ankle_speed"] = self._speed(f"{side}_ankle", P[a], dt)
 
-        self.t_prev, self.P_prev = t, P.copy()
+        self.t_prev = t
         return f
 
     def cycle_signal(self, f):
-        name = self.profile.name
-        if name == "rowing":
-            return 0.5 * (f["knee_L"] + f["knee_R"])
-        if name == "cycling":
-            return f["knee_L"] - f["knee_R"]
-        return f.get("ankle_diff", float("nan"))
+        if self.profile.name == "running":
+            return f.get("ankle_exc", float("nan"))
+        return f["knee"]
 
 
 # --------------------------------------------------------------------------
 # Main analyzer
 # --------------------------------------------------------------------------
 FRAME_FIELDS = [
-    "t", "pose_ok", "rate", "rate_conf", "intensity", "fatigue", "slouch", "asymmetry",
-    "cycles", "calibrated", "trunk_flex", "neck_flex", "trunk_len", "kinetic",
-    "knee_L", "knee_R", "hip_L", "hip_R", "elbow_L", "elbow_R", "ankle_L", "ankle_R",
-    "knee_L_vel", "knee_R_vel", "hip_L_vel", "hip_R_vel", "elbow_L_vel", "elbow_R_vel",
-    "ankle_L_vel", "ankle_R_vel", "trunk_flex_vel",
-    "wrist_L_speed", "wrist_R_speed", "ankle_L_speed", "ankle_R_speed",
+    "t", "pose_ok", "side", "rate", "rate_conf", "fatigue", "slouch",
+    "cycles", "calibrated", "trunk_flex", "neck_flex", "trunk_len",
+    "knee", "hip", "elbow", "ankle",
+    "knee_vel", "hip_vel", "elbow_vel", "ankle_vel", "trunk_flex_vel",
+    "wrist_speed", "ankle_speed",
 ]
 
 
 class KinematicAnalyzer:
-    def __init__(self, activity, warmup_s=20.0, baseline_cycles=15, fps_hint=30.0):
+    def __init__(self, activity, warmup_s=20.0, baseline_cycles=15, fps_hint=30.0, side="auto"):
         self.profile = PROFILES[activity]
         self.warmup_s = warmup_s
         self.n_baseline = baseline_cycles
@@ -471,6 +429,9 @@ class KinematicAnalyzer:
         self.features = FeatureExtractor(self.profile)
         self.rate_est = RateEstimator(self.profile.band_hz, fs=fps_hint)
         self.detector = CycleDetector(self.profile.band_hz)
+        self.side = None if side == "auto" else side
+        self.side_locked = self.side is not None
+        self.vis_sum = {"L": 0.0, "R": 0.0}
         self.t0 = None
         self.freq, self.rate_conf, self._last_rate_t = float("nan"), 0.0, -1e9
         self.cycle_buf = []
@@ -478,8 +439,7 @@ class KinematicAnalyzer:
         self.baseline_pool = []
         self.baseline = None
         self.fatigue = 0.0
-        self.asymmetry = float("nan")
-        self.ema = {}               # slow EMAs of posture & speed for continuous scores
+        self.ema = {}               # slow EMAs of posture for the continuous slouch score
         self.t_last = None
 
     # ---------------- public -----------------
@@ -491,8 +451,10 @@ class KinematicAnalyzer:
         """Feed one frame of world landmarks (33x3, metres) + visibility (33,)."""
         if self.t0 is None:
             self.t0 = t
+        vis = np.asarray(vis, dtype=float)
+        side = self._pick_side(t, vis)
         P = self.lm_filter(t, P_world)
-        f = self.features(t, P, np.asarray(vis, dtype=float))
+        f = self.features(t, P, vis, side)
         sig = self.features.cycle_signal(f)
         f["signal"] = sig
 
@@ -506,9 +468,9 @@ class KinematicAnalyzer:
         ev = self.detector.update(t, sig, expected)
         if ev is not None:
             if ev[0] == "cycle":
-                _, t_start, t_half, t_end = ev
+                _, t_start, t_end = ev
                 frames = [fr for fr in self.cycle_buf if t_start <= fr["t"] <= t_end]
-                self._on_cycle(frames, t_start, t_half, t_end)
+                self._on_cycle(frames, t_start, t_end)
             self.cycle_buf = [self.cycle_buf[-1]]
 
         self._update_emas(t, f, expected)
@@ -525,19 +487,29 @@ class KinematicAnalyzer:
     def rate(self):
         return self.freq * self.profile.per_min if self.rate_conf > 0.15 else float("nan")
 
-    # ---------------- continuous scores -----------------
+    # ---------------- side selection -----------------
+    def _pick_side(self, t, vis):
+        """Use the body side facing the camera; locked once the warm-up ends."""
+        if not self.side_locked:
+            for name, idx in SIDES.items():
+                self.vis_sum[name] += float(np.mean(vis[list(idx[1:7])]))
+            self.side = "L" if self.vis_sum["L"] >= self.vis_sum["R"] else "R"
+            if t - self.t0 >= self.warmup_s:
+                self.side_locked = True
+        return self.side
+
+    # ---------------- continuous slouch score -----------------
     def _update_emas(self, t, f, expected):
         dt = 1 / 30 if self.t_last is None else max(t - self.t_last, 1e-3)
         self.t_last = t
         tau = expected or 2.0  # average over ~one cycle so in-cycle motion cancels
-        speed = float(np.nanmean([f[k] for k in self.profile.speed_keys]))
-        for k, v in (("trunk_flex", f["trunk_flex"]), ("neck_flex", f["neck_flex"]),
-                     ("trunk_len", f["trunk_len"]), ("speed", speed)):
+        for k in ("trunk_flex", "neck_flex", "trunk_len"):
+            v = f[k]
             if not np.isfinite(v):
                 continue
             if k not in self.ema:
                 self.ema[k] = v
-            self.ema[k] += ema_alpha(dt, tau if k != "speed" else 3.0) * (v - self.ema[k])
+            self.ema[k] += ema_alpha(dt, tau) * (v - self.ema[k])
 
     def _slouch(self, trunk_flex, neck_flex, trunk_len):
         """0 = baseline posture, 1 = clearly slouched. Needs a baseline."""
@@ -551,38 +523,23 @@ class KinematicAnalyzer:
         ]
         return float(np.clip(np.mean(parts), 0.0, 1.5))
 
-    def _intensity(self):
-        p = self.profile
-        lo, hi = p.rate_ref
-        speed_n = np.clip(self.ema.get("speed", 0.0) / p.speed_ref, 0.0, 1.2)
-        r = self.rate
-        if np.isfinite(r):
-            score = 0.5 * np.clip((r - lo) / (hi - lo), 0.0, 1.0) + 0.5 * speed_n
-        else:
-            score = 0.5 * speed_n
-        return float(np.clip(score, 0.0, 1.0) * 100.0)
-
     def _frame_row(self, t, f):
         slouch = self._slouch(self.ema.get("trunk_flex", np.nan), self.ema.get("neck_flex", np.nan),
                               self.ema.get("trunk_len", np.nan))
         row = {k: f.get(k, "") for k in FRAME_FIELDS}
         row.update(t=t, pose_ok=1, rate=self.rate, rate_conf=self.rate_conf,
-                   intensity=self._intensity(), fatigue=self.fatigue,
+                   fatigue=self.fatigue,
                    slouch=100 * slouch if np.isfinite(slouch) else float("nan"),
-                   asymmetry=self.asymmetry, cycles=len(self.cycles),
-                   calibrated=int(self.baseline is not None))
+                   cycles=len(self.cycles), calibrated=int(self.baseline is not None))
         return {k: (round(v, 4) if isinstance(v, float) and np.isfinite(v) else
                     ("" if isinstance(v, float) else v)) for k, v in row.items()}
 
     # ---------------- per-cycle analysis -----------------
-    def _on_cycle(self, frames, t_start, t_half, t_end):
+    def _on_cycle(self, frames, t_start, t_end):
         if len(frames) < 6:
             return
-        m = self._cycle_metrics(frames, t_start, t_half, t_end)
+        m = self._cycle_metrics(frames, t_start, t_end)
         self.cycles.append(m)
-        if not np.isnan(m["asymmetry"]):
-            self.asymmetry = m["asymmetry"] if np.isnan(self.asymmetry) else \
-                0.7 * self.asymmetry + 0.3 * m["asymmetry"]
 
         if self.baseline is None:
             if t_end - self.t0 >= self.warmup_s:
@@ -599,7 +556,7 @@ class KinematicAnalyzer:
         m.update({f"fc_{k}": round(v, 4) for k, v in comps.items()})
         m["fatigue"] = round(self.fatigue, 2)
 
-    def _cycle_metrics(self, frames, t_start, t_half, t_end):
+    def _cycle_metrics(self, frames, t_start, t_end):
         p = self.profile
 
         def arr(k):
@@ -607,50 +564,37 @@ class KinematicAnalyzer:
 
         t = arr("t")
         T = t_end - t_start
-        m = {"t_start": round(t_start, 3), "t_end": round(t_end, 3), "period": T,
-             "rate": p.per_min / T}
+        m = {"t_start": round(t_start, 3), "t_end": round(t_end, 3), "side": frames[-1]["side"],
+             "period": T, "rate": p.per_min / T, "visibility": float(np.nanmean(arr("vis")))}
 
-        # Range of motion and peak angular velocity per side
-        vis_ok = min(np.nanmean(arr("vis_L")), np.nanmean(arr("vis_R"))) > 0.5
-        sis = []
-        for base in p.sym_keys:
-            for side in ("L", "R"):
-                x = arr(f"{base}_{side}")
-                m[f"rom_{base}_{side}"] = float(np.nanmax(x) - np.nanmin(x))
-                if base in ANGLE_BASES:
-                    m[f"pkvel_{base}_{side}"] = float(np.nanmax(np.abs(arr(f"{base}_{side}_vel"))))
-            if vis_ok:
-                sis.append(symmetry_index(m[f"rom_{base}_L"], m[f"rom_{base}_R"]))
-                if base in ANGLE_BASES:
-                    sis.append(symmetry_index(m[f"pkvel_{base}_L"], m[f"pkvel_{base}_R"]))
+        # Range of motion and peak angular velocity of each joint
+        for key in ANGLE_KEYS:
+            x = arr(key)
+            m[f"rom_{key}"] = float(np.nanmax(x) - np.nanmin(x))
+            m[f"pkvel_{key}"] = float(np.nanmax(np.abs(arr(f"{key}_vel"))))
 
-        # Timing: L/R half-cycle symmetry (cycling/running) or drive:recovery (rowing)
-        pos_half, neg_half = t_half - t_start, t_end - t_half
-        if p.antiphase:
-            m["timing_asym"] = symmetry_index(pos_half, neg_half)
-            sis.append(m["timing_asym"])
-        else:
+        # Rowing: drive:recovery time ratio (knee extending vs flexing)
+        if p.name == "rowing":
             sig = arr("signal")
             i_max, i_min = int(np.nanargmax(sig)), int(np.nanargmin(sig))
             if i_max < i_min:
                 drive = (t[i_max] - t_start) + (t_end - t[i_min])
                 recovery = t[i_min] - t[i_max]
                 m["drive_recovery_ratio"] = drive / recovery if recovery > 0 else float("nan")
-        m["asymmetry"] = nanmedian(sis) if sis else float("nan")
 
         # Main range of motion
         if p.name == "rowing":
             hf = arr("hand_foot")
             m["rom_main"] = float(np.nanmax(hf) - np.nanmin(hf))
         elif p.name == "cycling":
-            m["rom_main"] = 0.5 * (m["rom_knee_L"] + m["rom_knee_R"])
+            m["rom_main"] = m["rom_knee"]
         else:
-            m["rom_main"] = 0.5 * (m["rom_ankle_exc_L"] + m["rom_ankle_exc_R"])
+            ex = arr("ankle_exc")
+            m["rom_main"] = float(np.nanmax(ex) - np.nanmin(ex))
 
-        speed = np.nanmean(np.vstack([arr(k) for k in p.speed_keys]), axis=0)
+        speed = arr(f"{p.effector}_speed")
         m["peak_speed"] = float(np.nanmax(speed))
         m["mean_speed"] = float(np.nanmean(speed))
-        m["kinetic"] = float(np.nanmean(arr("kinetic")))
         for k in ("trunk_flex", "neck_flex", "trunk_len"):
             m[k] = float(np.nanmean(arr(k)))
         m["jerk"] = jerk_cost(t, arr("signal"))
@@ -658,12 +602,10 @@ class KinematicAnalyzer:
 
     def _build_baseline(self):
         pool = self.baseline_pool
-        keys = ("period", "rate", "rom_main", "peak_speed", "asymmetry", "jerk",
+        keys = ("period", "rate", "rom_main", "peak_speed", "jerk",
                 "trunk_flex", "neck_flex", "trunk_len", "mean_speed")
         b = {k: nanmedian([c.get(k, np.nan) for c in pool]) for k in keys}
         b["cv"] = self._cv(pool)
-        if not np.isfinite(b["asymmetry"]):
-            b["asymmetry"] = 0.0
         self.baseline = b
 
     @staticmethod
@@ -679,7 +621,7 @@ class KinematicAnalyzer:
         b = self.baseline
         recent = self.cycles[-5:]  # rolling median damps cycle-to-cycle noise
         r = {k: nanmedian([c.get(k, np.nan) for c in recent])
-             for k in ("rom_main", "peak_speed", "asymmetry", "jerk", "rate",
+             for k in ("rom_main", "peak_speed", "jerk", "rate",
                        "trunk_flex", "neck_flex", "trunk_len")}
         S = FATIGUE_SCALE
 
@@ -690,7 +632,6 @@ class KinematicAnalyzer:
             "rom_loss": rel_loss("rom_main") / S["rom_loss"],
             "speed_loss": rel_loss("peak_speed") / S["speed_loss"],
             "slouch": self._slouch(r["trunk_flex"], r["neck_flex"], r["trunk_len"]),
-            "asymmetry": pos(r["asymmetry"] - b["asymmetry"]) / S["asymmetry"],
             "variability": pos(self._cv(self.cycles[-8:]) - b["cv"]) / S["variability"]
             if np.isfinite(b["cv"]) else 0.0,
             "jerk": pos(r["jerk"] - b["jerk"]) / S["jerk"],
@@ -703,6 +644,7 @@ class KinematicAnalyzer:
         last = tracked[-max(1, len(tracked) // 4):] if tracked else []
         return {
             "activity": self.profile.name,
+            "side": self.side,
             "rate_unit": self.profile.rate_unit,
             "main_rom": self.profile.rom_label,
             "cycles": len(self.cycles),
@@ -798,18 +740,21 @@ def score_color(v):
 
 def draw_overlay(cv2, frame, xy, vis, row, profile, history):
     h, w = frame.shape[:2]
+    side = row.get("side") or ""
     if xy is not None:
         pts = (xy * [w, h]).astype(int)
+        near = set(SIDES[side]) if side in SIDES else set()
         for a, b in SKELETON:
             if vis[a] > 0.4 and vis[b] > 0.4:
-                left = a % 2 == 1 and b % 2 == 1
+                analysed = a in near and b in near
                 cv2.line(frame, tuple(pts[a]), tuple(pts[b]),
-                         (255, 180, 0) if left else (0, 140, 255), 2, cv2.LINE_AA)
+                         (0, 140, 255) if analysed else (150, 150, 150),
+                         3 if analysed else 1, cv2.LINE_AA)
         for i in range(11, 33):
             if vis[i] > 0.4:
                 cv2.circle(frame, tuple(pts[i]), 3, (255, 255, 255), -1, cv2.LINE_AA)
 
-    panel_w, panel_h = 300, 230
+    panel_w, panel_h = 300, 200
     overlay = frame.copy()
     cv2.rectangle(overlay, (10, 10), (10 + panel_w, 10 + panel_h), (20, 20, 20), -1)
     cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
@@ -818,11 +763,11 @@ def draw_overlay(cv2, frame, xy, vis, row, profile, history):
         return spec.format(v) if v not in ("", None) else "--"
 
     lines = [
-        f"{profile.name.upper()}   cycles: {row.get('cycles', 0)}",
+        f"{profile.name.upper()}   cycles: {row.get('cycles', 0)}   side: {side or '--'}",
         f"Rate: {fmt(row.get('rate'))} {profile.rate_unit}",
-        f"Slouch: {fmt(row.get('slouch'))}   Asym: {fmt(row.get('asymmetry'), '{:.1f}')}%",
+        f"Slouch: {fmt(row.get('slouch'))}",
         f"Trunk {fmt(row.get('trunk_flex'))} deg  Neck {fmt(row.get('neck_flex'))} deg",
-        f"Knee vel L/R: {fmt(row.get('knee_L_vel'))}/{fmt(row.get('knee_R_vel'))} deg/s",
+        f"Knee vel: {fmt(row.get('knee_vel'))} deg/s",
     ]
     if not row.get("calibrated"):
         lines.append("Calibrating baseline...")
@@ -831,24 +776,21 @@ def draw_overlay(cv2, frame, xy, vis, row, profile, history):
                     (255, 255, 255), 1, cv2.LINE_AA)
 
     y = 35 + 22 * len(lines) + 5
-    for label, key in (("Intensity", "intensity"), ("Fatigue", "fatigue")):
-        v = row.get(key)
-        v = float(v) if v not in ("", None) else 0.0
-        cv2.putText(frame, f"{label} {v:.0f}", (20, y + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                    (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.rectangle(frame, (130, y), (130 + 160, y + 14), (80, 80, 80), -1)
-        cv2.rectangle(frame, (130, y), (130 + int(1.6 * v), y + 14), score_color(v), -1)
-        y += 24
+    v = row.get("fatigue")
+    v = float(v) if v not in ("", None) else 0.0
+    cv2.putText(frame, f"Fatigue {v:.0f}", (20, y + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.rectangle(frame, (130, y), (130 + 160, y + 14), (80, 80, 80), -1)
+    cv2.rectangle(frame, (130, y), (130 + int(1.6 * v), y + 14), score_color(v), -1)
 
-    # Sparkline of the last 60 s
+    # Sparkline of the last 60 s of fatigue
     if len(history) > 2:
-        x0, y0, gw, gh = 20, 10 + panel_h - 8, panel_w - 20, 40
+        x0, y0, gw, gh = 20, 10 + panel_h - 8, panel_w - 20, 30
         ts = np.array([p[0] for p in history])
         span = max(ts[-1] - ts[0], 1e-3)
-        for idx, color in ((1, (255, 200, 0)), (2, (60, 60, 255))):
-            pts = [(x0 + int(gw * (p[0] - ts[0]) / span), y0 - int(gh * p[idx] / 100.0))
-                   for p in history]
-            cv2.polylines(frame, [np.array(pts, np.int32)], False, color, 1, cv2.LINE_AA)
+        pts = [(x0 + int(gw * (p[0] - ts[0]) / span), y0 - int(gh * p[1] / 100.0))
+               for p in history]
+        cv2.polylines(frame, [np.array(pts, np.int32)], False, (60, 60, 255), 1, cv2.LINE_AA)
     return frame
 
 
@@ -868,16 +810,13 @@ def plot_timeline(rows, cycles, profile, path):
     fig, ax = plt.subplots(4, 1, figsize=(11, 10), sharex=True)
     ax[0].plot(t, col("rate"), color="#2a6fdb")
     ax[0].set_ylabel(f"Rate ({profile.rate_unit})")
-    ax[1].plot(t, col("intensity"), label="Intensity", color="#e08a00")
-    ax[1].plot(t, col("fatigue"), label="Fatigue", color="#c62828")
+    ax[1].plot(t, col("fatigue"), color="#c62828")
     ax[1].set_ylim(0, 100)
-    ax[1].set_ylabel("Score (0-100)")
-    ax[1].legend(loc="upper left")
-    ax[2].plot(t, col("slouch"), label="Slouch", color="#6a1b9a")
-    ax[2].plot(t, col("asymmetry"), label="Asymmetry (%)", color="#00897b")
-    ax[2].legend(loc="upper left")
-    ax[3].plot(t, col("knee_L_vel"), label="Knee L", lw=0.8)
-    ax[3].plot(t, col("knee_R_vel"), label="Knee R", lw=0.8)
+    ax[1].set_ylabel("Fatigue Index")
+    ax[2].plot(t, col("slouch"), color="#6a1b9a")
+    ax[2].set_ylabel("Slouch")
+    ax[3].plot(t, col("knee_vel"), label="Knee", lw=0.8)
+    ax[3].plot(t, col("hip_vel"), label="Hip", lw=0.8)
     ax[3].set_ylabel("Angular velocity (deg/s)")
     ax[3].set_xlabel("Time (s)")
     ax[3].legend(loc="upper left")
@@ -923,6 +862,8 @@ def main():
     ap.add_argument("--source", required=True, help="video file path or webcam index (e.g. 0)")
     ap.add_argument("--out", default=None, help="output directory")
     ap.add_argument("--model", default="full", choices=["lite", "full", "heavy"])
+    ap.add_argument("--side", default="auto", choices=["auto", "L", "R"],
+                    help="athlete's body side facing the camera (default: auto-detect)")
     ap.add_argument("--warmup", type=float, default=20.0, help="seconds ignored before baseline")
     ap.add_argument("--baseline-cycles", type=int, default=15)
     ap.add_argument("--save-video", action="store_true")
@@ -944,7 +885,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     pose = PoseEstimator(args.model)
-    analyzer = KinematicAnalyzer(args.activity, args.warmup, args.baseline_cycles, fps)
+    analyzer = KinematicAnalyzer(args.activity, args.warmup, args.baseline_cycles, fps, args.side)
     profile = analyzer.profile
     writer, rows, history = None, [], deque()
     t_wall0, idx = time.monotonic(), 0
@@ -969,8 +910,8 @@ def main():
                 row = analyzer.update(t, W, vis)
             rows.append(row)
 
-            if row.get("intensity") not in ("", None):
-                history.append((t, float(row["intensity"]), float(row["fatigue"])))
+            if row.get("calibrated"):
+                history.append((t, float(row["fatigue"])))
             while history and t - history[0][0] > 60:
                 history.popleft()
 
@@ -993,8 +934,7 @@ def main():
 
             if idx % int(fps * 5) == 0:
                 print(f"  t={t:6.1f}s rate={row.get('rate')} {profile.rate_unit} "
-                      f"intensity={row.get('intensity')} fatigue={row.get('fatigue')} "
-                      f"cycles={row.get('cycles')}")
+                      f"fatigue={row.get('fatigue')} cycles={row.get('cycles')}")
     finally:
         cap.release()
         if writer is not None:
