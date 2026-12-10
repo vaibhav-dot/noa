@@ -140,8 +140,17 @@ derived/pose/<id>/          pose output (frames.csv, cycles.csv, summary.json)
 
 ## Data access for reviewers
 
-Subjects are pseudonymised (S01, P01-P03); the code-to-name key is never stored in S3.
-Videos show participants, so share them only if their consent covers it.
+**Dataset download:** [`noa-data-v1.zip`](https://github.com/vaibhav-dot/noa/releases/tag/data-v1)
+(13 MB, GitHub release `data-v1`). It holds all six sessions used in the report: raw headband,
+Polar and reaction-time files, the processed haemoglobin and the pose output, with a data dictionary.
+Unzip it and copy `sessions/` into the repository root to run the code on it.
+
+Subjects are pseudonymised (S01, P01-P03); the code-to-name key is never stored in S3 or in the
+release. Videos show participants, so they are excluded from the release and kept only in S3.
+The release is an export: AWS S3 remains the system's storage, written by the recorders and read
+by the analysis and the app (see `cloud/`).
+
+The options below give access to the live S3 copy instead.
 
 **Download links (no AWS account needed).** Time-limited HTTPS links to every file,
 without videos unless `--video` is given:
