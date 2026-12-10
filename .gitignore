@@ -1,6 +1,24 @@
+# Python
 __pycache__/
 *.pyc
+
+# Editor / OS
 .DS_Store
+.vscode/
+
+# Downloaded at first use (pose/estimator.py)
 models/
+
+# Recorded data: lives in S3 only (python3 -m cloud upload / pull), never in git
+sessions/
 results/
+*.csv
+*.mov
+*.MOV
 *.mp4
+*.m4v
+
+# Secrets
+.env
+*.pem
+credentials*
