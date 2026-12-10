@@ -41,10 +41,23 @@ firmware/    headband firmware: fnirs_log/fnirs_log.ino (upload with the Arduino
 
 ```bash
 /usr/bin/python3 -m pip install --user -r requirements.txt
-aws configure set region eu-west-2 && aws login
+aws configure set region eu-west-2 && aws login     # only for recording and S3 access
 ```
 
-Run every command from this folder, or from VS Code's Run and Debug menu (`.vscode/launch.json`).
+Run every command from this folder.
+
+## Quick start for reviewers (no hardware, no AWS)
+
+Download [`noa-data-v1.zip`](https://github.com/vaibhav-dot/noa/releases/tag/data-v1), unzip it,
+and move its `sessions/` folder into this folder. Then:
+
+```bash
+/usr/bin/python3 -m sensors.fnirs_clean sessions/20261204-105719_P03_cycling   # raw light -> haemoglobin (rewrites processed/)
+/usr/bin/python3 -m app.evaluate                                               # replay every session through the cue rules
+/usr/bin/python3 -m app --replay sessions/20261204-105719_P03_cycling --speed 10   # open the printed address
+```
+
+Re-running the clean-up on the released raw files reproduces the released `processed/` files exactly.
 
 ## Testing the headband
 
