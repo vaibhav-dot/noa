@@ -1,0 +1,138 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  noa - storage for recording sessions (video, pose, headband fNIRS, heart rate)
+  and a role that SageMaker training jobs use to read them.
+
+  Deploy (after `aws login`):
+    aws cloudformation deploy --stack-name noa --template-file cloud/template.yaml \
+        --capabilities CAPABILITY_NAMED_IAM
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: noa
+  RawVideoArchiveDays:
+    Type: Number
+    Default: 90
+    Description: Days before raw video moves to cheaper Glacier Instant Retrieval storage.
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain          # deleting the stack never deletes recordings
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-data-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: archive-raw-video
+            Status: Enabled
+            Prefix: raw/
+            Transitions:
+              - { StorageClass: GLACIER_IR, TransitionInDays: !Ref RawVideoArchiveDays }
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+          - Id: abort-stalled-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+
+  DenyInsecureTransport:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Statement:
+          - Sid: HttpsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt DataBucket.Arn
+              - !Sub "${DataBucket.Arn}/*"
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # Laptop / recorder: upload sessions and read them back. Attach to your
+  # IAM Identity Center permission set or IAM user.
+  UploaderPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${ProjectName}-uploader"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [s3:ListBucket]
+            Resource: !GetAtt DataBucket.Arn
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+            Resource: !Sub "${DataBucket.Arn}/*"
+
+  # Reviewer (e.g. module lead): read-only, cannot change or delete anything.
+  # Attach to a dedicated IAM user or role for the reviewer, never to a shared account.
+  ReaderPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${ProjectName}-reader"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [s3:ListBucket]
+            Resource: !GetAtt DataBucket.Arn
+          - Effect: Allow
+            Action: [s3:GetObject]
+            Resource: !Sub "${DataBucket.Arn}/*"
+
+  # SageMaker training / processing jobs: read everything, write only derived data and models.
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-sagemaker"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: sagemaker.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: data-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub "${DataBucket.Arn}/*"
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource:
+                  - !Sub "${DataBucket.Arn}/derived/*"
+                  - !Sub "${DataBucket.Arn}/datasets/*"
+                  - !Sub "${DataBucket.Arn}/models/*"
+              - Effect: Allow
+                Action: [ecr:GetAuthorizationToken, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: "*"
+
+Outputs:
+  BucketName:
+    Value: !Ref DataBucket
+  SageMakerRoleArn:
+    Value: !GetAtt SageMakerRole.Arn
+  UploaderPolicyArn:
+    Value: !Ref UploaderPolicy
+  ReaderPolicyArn:
+    Value: !Ref ReaderPolicy

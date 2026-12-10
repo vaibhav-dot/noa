@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f4f2ee">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<title>Noa</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">noa</div>
+  <div id="session" class="session">no live session</div>
+  <div id="conn" class="conn" title="connection to the laptop"></div>
+</header>
+
+<main>
+  <div id="banner" class="banner ok">
+      <div class="banner-icon" id="banner-icon"></div>
+      <div>
+        <div class="banner-title" id="banner-title">Waiting for the session</div>
+        <div class="banner-text" id="banner-text">Start the recorder on the laptop.</div>
+      </div>
+    </div>
+
+  <!-- LIVE -->
+  <section id="view-live" class="view active">
+    <div class="clock"><span id="elapsed">--:--</span><span id="phase" class="muted"></span></div>
+    <div id="cards" class="cards"></div>
+    <button id="sound" class="wide">Enable sound, voice and vibration</button>
+    <h3>Cues this session</h3>
+    <ul id="cue-log" class="cue-log"><li class="muted">none yet</li></ul>
+  </section>
+
+  <!-- DESK -->
+  <section id="view-desk" class="view">
+    <div class="desk-top">
+      <div><div class="muted">time on task</div><div id="desk-time" class="big">--:--</div></div>
+      <div><div class="muted">next sleepiness rating</div><div id="desk-next" class="big">--:--</div></div>
+    </div>
+    <div id="desk-brain"></div>
+    <h3>How sleepy are you right now? <span class="muted">(KSS)</span></h3>
+    <div id="kss" class="kss"></div>
+    <div class="kss-legend"><span>1 extremely alert</span><span>5 neither</span><span>9 fighting sleep</span></div>
+    <div class="row">
+      <button id="pause" class="wide">Pause (break)</button>
+    </div>
+    <p id="desk-note" class="muted small"></p>
+  </section>
+
+  <!-- SUMMARY -->
+  <section id="view-summary" class="view">
+    <select id="pick" class="wide"></select>
+    <div id="summary"></div>
+  </section>
+
+  <!-- READINESS -->
+  <section id="view-ready" class="view">
+    <div id="ready"></div>
+  </section>
+</main>
+
+<nav>
+  <button data-view="live" class="active"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Live</button>
+  <button data-view="desk"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M8 20h8M12 16v4"/></svg>Desk</button>
+  <button data-view="summary"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Summary</button>
+  <button data-view="ready"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Readiness</button>
+</nav>
+
+<div id="flash" class="flash"></div>
+<script src="app.js"></script>
+</body>
+</html>
